@@ -1,97 +1,118 @@
 #!/usr/bin/env python3
-"""news-image-20261205 entry: copy the front-page image to the output dir.
+"""Copy entry.png into the make.fun output directory, after checks.
 
-The program is intentionally trivial and deterministic: it copies
-entry.png (the image this repository holds) to
-$MAKEFUN_OUTPUT_DIR/entry.png (default /output), then reports on stderr
-any gate limit the image breaks, so a local run shows it before submit.
-Standard library only; no network, no randomness, no clock.
+Standard library only. Deterministic: no network, no randomness, no
+clock. The source image lives next to this script; the destination
+directory comes from MAKEFUN_OUTPUT_DIR (default /output).
+
+Before writing, the PNG is validated: at most 1048576 bytes, a real
+PNG signature, dimensions within 1024x1024, every chunk CRC correct,
+and the file ending exactly at the IEND chunk. Problems go to stderr
+with a non-zero exit; success is reported on stdout.
 """
+
 import os
-import shutil
 import struct
 import sys
 import zlib
 
-MAX_BYTES = 1_048_576
-MAX_WIDTH = 1024
-MAX_HEIGHT = 1024
+SOURCE_NAME = "entry.png"
+DEST_NAME = "entry.png"
+MAX_BYTES = 1048576
+MAX_SIDE = 1024
+PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
 
 
-def here():
-    return os.path.dirname(os.path.abspath(__file__))
+class EntryProblem(Exception):
+    """Raised when the source image fails a validation gate."""
 
 
-def png_size(path):
-    """(width, height) from a PNG's IHDR, or None if not a PNG."""
-    with open(path, "rb") as f:
-        head = f.read(33)
-    if len(head) < 33 or head[:8] != b"\x89PNG\r\n\x1a\n":
-        return None
-    if head[12:16] != b"IHDR":
-        return None
-    width, height = struct.unpack(">II", head[16:24])
+def load_source():
+    here = os.path.dirname(os.path.abspath(__file__))
+    path = os.path.join(here, SOURCE_NAME)
+    try:
+        with open(path, "rb") as handle:
+            return path, handle.read()
+    except OSError as exc:
+        raise EntryProblem(f"cannot read {path}: {exc}") from exc
+
+
+def parse_chunks(blob):
+    """Walk the PNG chunk list, checking CRCs; return (width, height)."""
+    if len(blob) < 8 or blob[:8] != PNG_MAGIC:
+        raise EntryProblem("not a PNG file (bad signature)")
+    if len(blob) > MAX_BYTES:
+        raise EntryProblem(
+            f"file is {len(blob)} bytes, over the {MAX_BYTES} limit")
+
+    offset = 8
+    width = height = None
+    seen_header = False
+    while True:
+        if offset + 8 > len(blob):
+            raise EntryProblem("truncated chunk header")
+        length, kind = struct.unpack_from(">I4s", blob, offset)
+        data_start = offset + 8
+        data_end = data_start + length
+        if data_end + 4 > len(blob):
+            raise EntryProblem(f"truncated {kind.decode('ascii', 'replace')} chunk")
+        stored_crc, = struct.unpack_from(">I", blob, data_end)
+        actual_crc = zlib.crc32(kind + blob[data_start:data_end]) & 0xFFFFFFFF
+        if stored_crc != actual_crc:
+            raise EntryProblem(
+                f"{kind.decode('ascii', 'replace')} chunk CRC mismatch")
+        if kind == b"IHDR":
+            if seen_header:
+                raise EntryProblem("duplicate IHDR chunk")
+            if length != 13:
+                raise EntryProblem("IHDR has the wrong length")
+            width, height = struct.unpack_from(">II", blob, data_start)
+            seen_header = True
+        offset = data_end + 4
+        if kind == b"IEND":
+            if offset != len(blob):
+                raise EntryProblem("bytes found after the IEND chunk")
+            break
+        if length > 0x7FFFFFFF:
+            raise EntryProblem("chunk length out of range")
+    if not seen_header:
+        raise EntryProblem("no IHDR chunk found")
+    if width is None or height is None or width < 1 or height < 1:
+        raise EntryProblem("missing image dimensions")
+    if width > MAX_SIDE or height > MAX_SIDE:
+        raise EntryProblem(
+            f"image is {width}x{height}, over the {MAX_SIDE}x{MAX_SIDE} limit")
     return width, height
 
 
-def png_whole(path):
-    """True when every PNG chunk parses, its CRC checks out, and the file
-    ends exactly at IEND (a whole image, nothing trailing)."""
-    with open(path, "rb") as f:
-        data = f.read()
-    if data[:8] != b"\x89PNG\r\n\x1a\n":
-        return False
-    pos = 8
-    while pos + 8 <= len(data):
-        (length,) = struct.unpack(">I", data[pos:pos + 4])
-        ctype = data[pos + 4:pos + 8]
-        end = pos + 8 + length + 4
-        if end > len(data):
-            return False
-        (crc,) = struct.unpack(">I", data[end - 4:end])
-        if zlib.crc32(ctype + data[pos + 8:pos + 8 + length]) & 0xFFFFFFFF != crc:
-            return False
-        if ctype == b"IEND":
-            return end == len(data)
-        pos = end
-    return False
-
-
-def main():
-    src = os.path.join(here(), "entry.png")
-    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR", "/output")
+def write_copy(blob, out_dir):
     os.makedirs(out_dir, exist_ok=True)
-    dst = os.path.join(out_dir, "entry.png")
-    shutil.copyfile(src, dst)
+    dest = os.path.join(out_dir, DEST_NAME)
+    try:
+        with open(dest, "wb") as handle:
+            handle.write(blob)
+    except OSError as exc:
+        raise EntryProblem(f"cannot write {dest}: {exc}") from exc
+    return dest
 
-    problems = []
-    size = os.path.getsize(src)
-    if size > MAX_BYTES:
-        problems.append(f"picture cap: entry.png is {size} bytes (max {MAX_BYTES})")
-    dims = png_size(src)
-    if dims is None:
-        problems.append("picture: entry.png is not a PNG whose size can be read")
-    else:
-        w, h = dims
-        if w > MAX_WIDTH or h > MAX_HEIGHT:
-            problems.append(
-                f"picture cap: entry.png is {w}x{h} pixels "
-                f"(max {MAX_WIDTH}x{MAX_HEIGHT})")
-        if w < 1 or h < 1:
-            problems.append(f"picture: entry.png is {w}x{h} pixels (min 1x1)")
-    if not png_whole(src):
-        problems.append("picture: entry.png is not a whole PNG "
-                        "(bad chunk CRC or trailing bytes)")
-    if problems:
-        print(f"main.py: copied entry.png ({size} bytes), "
-              "but the gate refuses it:", file=sys.stderr)
-        for p in problems:
-            print(f"  {p}", file=sys.stderr)
-    else:
-        w, h = dims
-        print(f"wrote {dst} ({size} bytes, {w}x{h})")
+
+def run():
+    source_path, blob = load_source()
+    width, height = parse_chunks(blob)
+    out_dir = os.environ.get("MAKEFUN_OUTPUT_DIR") or "/output"
+    dest = write_copy(blob, out_dir)
+    print(f"wrote {dest} ({len(blob)} bytes, {width}x{height}) "
+          f"from {source_path}")
     return 0
 
 
+def main():
+    try:
+        return run()
+    except EntryProblem as exc:
+        print(f"entry.png rejected: {exc}", file=sys.stderr)
+        return 1
+
+
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())
